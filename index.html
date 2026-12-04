@@ -33,7 +33,7 @@ summary{cursor:pointer;overflow-wrap:anywhere} details .grid,details .actions,de
 </head>
 <body>
 <main>
-<header><h1>锁屏动图</h1><div class="actions"><span id="estimate" aria-live="polite"></span><button id="export" class="primary" disabled>导出 APNG</button></div></header>
+<header><h1>锁屏动图</h1><div class="actions"><span id="estimate" aria-live="polite"></span><button id="exportGif" disabled>导出 GIF</button><button id="export" class="primary" disabled>导出 APNG</button></div></header>
 <div class="layout">
 <div class="preview">
 <canvas id="preview" width="576" height="1152" aria-label="手机锁屏预览"></canvas>
@@ -81,7 +81,19 @@ summary{cursor:pointer;overflow-wrap:anywhere} details .grid,details .actions,de
 <label>结束停留（秒）<input id="hold" type="number" min=".2" max="15" step=".1" value="1.5"></label>
 <label>动画帧率<select id="fps"><option value="6">6 fps</option><option value="10" selected>10 fps</option><option value="15">15 fps</option><option value="20">20 fps</option><option value="30">30 fps</option></select></label>
 <label>导出画质（分辨率）<select id="quality"><option value="1">原尺寸 · 576 × 1152</option><option value=".75" selected>均衡 · 432 × 864</option><option value=".5">省空间 · 288 × 576</option></select></label>
+<label>APNG 帧方式<select id="apngMode"><option value="delta">压缩 · 保存变化区域</option><option value="full">兼容 · 保存完整帧</option></select></label>
 <label>循环播放<select id="loops"><option value="1">一次</option><option value="2">两次</option><option value="0">无限</option></select></label>
+</div>
+</section>
+<section>
+<div class="heading"><h2>配置</h2></div>
+<label class="file-row"><input id="configNotifications" type="checkbox" style="width:auto">包含通知数量与顺序</label>
+<label class="file-row"><input id="configImages" type="checkbox" style="width:auto">包含壁纸图片（同时勾选通知时也包含头像）</label>
+<small>配置会保存编辑参数。发送者姓名、消息正文和发送时间不会写入配置。</small>
+<div class="actions">
+<button type="button" id="exportConfig" disabled>导出配置</button>
+<button type="button" id="importConfig" disabled>导入配置</button>
+<input type="file" id="configFile" accept=".json,application/json" hidden>
 </div>
 </section>
 </div>
@@ -167,7 +179,7 @@ function scene() {
     wall, waking, start, interval, transition, colors, wallpaperFrame:{...wallpaperFrame}, zoom:Number($('zoom').value)/100, glow:Number($('glow').value)/100, opacity:Number($('opacity').value)/100,
     messages:messages.map(message=>({...message})),
     total: (messages.length ? start+(messages.length-1)*interval+transition : waking ? 800 : 0) + Math.round(setting('hold')*1000),
-    loops:Number($('loops').value), fps:Number($('fps').value), quality:Number($('quality').value)
+    loops:Number($('loops').value), fullFrames:$('apngMode').value==='full', fps:Number($('fps').value), quality:Number($('quality').value)
   };
 }
 function text(g,value,x,y,color,size,weight=400,align='left') {
@@ -509,32 +521,6 @@ function chunk(type,data) {
   }
   return [integers(data.length),label,data,integers(crc^0xffffffff)];
 }
-async function pngFrame(surface=canvas,useDataURL=false) {
-  let png;
-  if(useDataURL) {
-    const encoded=surface.toDataURL('image/png').split(',')[1];
-    if(!encoded) throw Error('浏览器无法编码 PNG。');
-    png=Uint8Array.from(atob(encoded),letter=>letter.charCodeAt(0));
-  } else {
-    const blob=await new Promise((resolve,reject)=>surface.toBlob(
-      blob=>blob?resolve(blob):reject(Error('浏览器无法编码 PNG。')),'image/png'
-    ));
-    png=new Uint8Array(await blob.arrayBuffer());
-  }
-  const view=new DataView(png.buffer);
-  const idat=[];
-  let header;
-  for(let at=8;at+12<=png.length;) {
-    const len=view.getUint32(at);
-    const type=String.fromCharCode(...png.subarray(at+4,at+8));
-    const bytes=png.subarray(at+8,at+8+len);
-    if(type==='IHDR') header=bytes;
-    if(type==='IDAT') idat.push(bytes);
-    at+=12+len;
-  }
-  if(!header || !idat.length) throw Error('无法读取 PNG 帧。');
-  return {header,idat};
-}
 function frameTimes(data) {
   const times=[0];
   function sample(from,to) {
@@ -578,12 +564,34 @@ function deltaRect(current,previous) {
   }
   return right<0 ? {x:0,y:0,w:1,h:1} : {x:left,y:top,w:right-left+1,h:bottom-top+1};
 }
-async function croppedPNG(surface,pixels,rect,useDataURL=false) {
+function pngHeader(width,height) {
+  const header=new Uint8Array(13);
+  header.set(integers(width,height));
+  header.set([8,6],8); // Every frame uses 8-bit RGBA.
+  return header;
+}
+async function compressPNGFrame(pixels,rect) {
   const {x,y,w,h}=rect;
-  surface.width=w;
-  surface.height=h;
-  surface.getContext('2d').putImageData(pixels,-x,-y,x,y,w,h);
-  return pngFrame(surface,useDataURL);
+  const stride=w*4;
+  const filtered=new Uint8Array(h*(stride+1));
+  const sub=new Uint8Array(stride);
+  const up=new Uint8Array(stride);
+  for(let row=0;row<h;row++) {
+    const source=((y+row)*pixels.width+x)*4;
+    let subCost=0,upCost=0;
+    for(let i=0;i<stride;i++) {
+      const index=source+i;
+      sub[i]=pixels.data[index]-(i>=4?pixels.data[index-4]:0);
+      up[i]=pixels.data[index]-(row?pixels.data[index-pixels.width*4]:0);
+      subCost+=Math.min(sub[i],256-sub[i]);
+      upCost+=Math.min(up[i],256-up[i]);
+    }
+    const offset=row*(stride+1);
+    filtered[offset]=subCost<=upCost?1:2;
+    filtered.set(subCost<=upCost?sub:up,offset+1);
+  }
+  const stream=new Blob([filtered]).stream().pipeThrough(new CompressionStream('deflate'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 function queueEstimate() {
   clearTimeout(estimateTimer);
@@ -594,12 +602,11 @@ function queueEstimate() {
     const times=frameTimes(data);
     const count=Math.min(times.length-1,8);
     const g=captureContext(data);
-    const tile=document.createElement('canvas');
     const sizeOf=async index=>{
       const pixels=capturePixels(g,data,times[index]);
-      const previous=index===0 ? null : capturePixels(g,data,times[index-1]);
-      const {idat}=await croppedPNG(tile,pixels,deltaRect(pixels,previous));
-      return idat.reduce((total,chunk)=>total+chunk.length+16,38);
+      const previous=index===0 || data.fullFrames ? null : capturePixels(g,data,times[index-1]);
+      const bytes=await compressPNGFrame(pixels,deltaRect(pixels,previous));
+      return bytes.length+54;
     };
     try {
       const first=await sizeOf(0);
@@ -615,43 +622,121 @@ function queueEstimate() {
     }
   },350);
 }
-async function makeAPNG(data,progress,useDataURL=false) {
+async function makeAPNG(data,progress) {
   const times=frameTimes(data);
-  const output=[new Uint8Array([137,80,78,71,13,10,26,10])];
   const g=captureContext(data);
-  const tile=document.createElement('canvas');
+  const output=[new Uint8Array([137,80,78,71,13,10,26,10]),
+    ...chunk('IHDR',pngHeader(g.canvas.width,g.canvas.height)),
+    ...chunk('acTL',integers(times.length,data.loops))];
   let sequence=0, previous=null;
   for(const [i,time] of times.entries()) {
     progress(i+1,times.length);
     const pixels=capturePixels(g,data,time);
-    const rect=deltaRect(pixels,previous);
-    const {header,idat}=await croppedPNG(tile,pixels,rect,useDataURL);
+    const rect=deltaRect(pixels,data.fullFrames?null:previous);
+    const bytes=await compressPNGFrame(pixels,rect);
     previous=pixels;
-    if(i===0) {
-      output.push(...chunk('IHDR',header));
-      output.push(...chunk('acTL',integers(times.length,data.loops)));
-    }
     const control=new Uint8Array(26);
     control.set(integers(sequence++,rect.w,rect.h,rect.x,rect.y));
-    const controlView=new DataView(control.buffer);
-    controlView.setUint16(20,(times[i+1]??data.total)-time);
-    controlView.setUint16(22,1000);
+    const view=new DataView(control.buffer);
+    view.setUint16(20,(times[i+1]??data.total)-time);
+    view.setUint16(22,1000);
     output.push(...chunk('fcTL',control));
-    for(const bytes of idat) {
-      if(i===0) output.push(...chunk('IDAT',bytes));
-      else {
-        const frameData=new Uint8Array(4+bytes.length);
-        frameData.set(integers(sequence++));
-        frameData.set(bytes,4);
-        output.push(...chunk('fdAT',frameData));
-      }
+    if(i===0) output.push(...chunk('IDAT',bytes));
+    else {
+      const frameData=new Uint8Array(4+bytes.length);
+      frameData.set(integers(sequence++));
+      frameData.set(bytes,4);
+      output.push(...chunk('fdAT',frameData));
     }
   }
   output.push(...chunk('IEND',new Uint8Array()));
   return new Blob(output,{type:'image/png'});
 }
-async function exportAnimation(useDataURL=false) {
+function gifPalette() {
+  const colors=new Uint8Array(256*3);
+  for(let r=0;r<6;r++) for(let g=0;g<7;g++) for(let b=0;b<6;b++) {
+    colors.set([r*51,Math.round(g*255/6),b*51],(1+(r*7+g)*6+b)*3);
+  }
+  return colors;
+}
+function gifIndices(pixels) {
+  const indices=new Uint8Array(pixels.data.length/4);
+  for(let i=0;i<indices.length;i++) {
+    const at=i*4;
+    if(pixels.data[at+3]<128) continue;
+    const r=Math.round(pixels.data[at]/51);
+    const g=Math.round(pixels.data[at+1]*6/255);
+    const b=Math.round(pixels.data[at+2]/51);
+    indices[i]=1+(r*7+g)*6+b;
+  }
+  return indices;
+}
+function gifLZW(indices) {
+  const dict=new Map();
+  const bytes=[];
+  let bits=0,buffer=0,next=258;
+  function emit(code) {
+    buffer|=code<<bits;
+    bits+=9;
+    while(bits>=8) {
+      bytes.push(buffer&255);
+      buffer>>>=8;
+      bits-=8;
+    }
+  }
+  emit(256);
+  let prefix=indices[0];
+  for(let i=1;i<indices.length;i++) {
+    const value=indices[i];
+    const key=(prefix<<8)|value;
+    const entry=dict.get(key);
+    if(entry!==undefined) {
+      prefix=entry;
+      continue;
+    }
+    emit(prefix);
+    // Reset before the decoder needs a 10-bit code.
+    if(next===510) {
+      emit(256);
+      dict.clear();
+      next=258;
+    } else dict.set(key,next++);
+    prefix=value;
+  }
+  emit(prefix);
+  emit(257);
+  if(bits) bytes.push(buffer&255);
+  const blocks=[];
+  for(let i=0;i<bytes.length;i+=255) {
+    const block=bytes.slice(i,i+255);
+    blocks.push(Uint8Array.of(block.length,...block));
+  }
+  blocks.push(Uint8Array.of(0));
+  return blocks;
+}
+async function makeGIF(data,progress) {
+  const times=frameTimes(data);
+  const g=captureContext(data);
+  const {width,height}=g.canvas;
+  const w=[width&255,width>>>8], h=[height&255,height>>>8];
+  const output=[encoder.encode('GIF89a'),Uint8Array.of(...w,...h,0xf7,0,0),gifPalette()];
+  if(data.loops!==1) output.push(Uint8Array.of(0x21,0xff,11),encoder.encode('NETSCAPE2.0'),
+    Uint8Array.of(3,1,data.loops?data.loops-1:0,0,0));
+  for(const [i,time] of times.entries()) {
+    progress(i+1,times.length);
+    await new Promise(resolve=>setTimeout(resolve,0));
+    const delay=Math.max(2,Math.round(((times[i+1]??data.total)-time)/10));
+    const pixels=capturePixels(g,data,time);
+    output.push(Uint8Array.of(0x21,0xf9,4,9,delay&255,delay>>>8,0,0),
+      Uint8Array.of(0x2c,0,0,0,0,...w,...h,0,8));
+    for(const block of gifLZW(gifIndices(pixels))) output.push(block);
+  }
+  output.push(Uint8Array.of(0x3b));
+  return new Blob(output,{type:'image/gif'});
+}
+async function exportAnimation(format,compatibility=false) {
   const data=scene();
+  if(compatibility) data.fullFrames=true;
   cancelAnimationFrame(animation);
   clearTimeout(estimateTimer);
   estimateVersion++;
@@ -663,29 +748,32 @@ async function exportAnimation(useDataURL=false) {
   save.hidden=true;
   save.removeAttribute('href');
   $('retry').hidden=true;
-  for(const id of ['export','play','end']) $(id).disabled=true;
+  for(const id of ['export','exportGif','play','end']) $(id).disabled=true;
   try {
-    const blob=await makeAPNG(data,(i,n)=>status('正在编码 '+i+' / '+n+' 帧'),useDataURL);
+    const build=format==='GIF'?makeGIF:makeAPNG;
+    const blob=await build(data,(i,n)=>status('正在编码 '+i+' / '+n+' 帧'));
     savedUrl=URL.createObjectURL(blob);
     save.href=savedUrl;
-    save.download='lockscreen-'+$('clock').value.replaceAll(':','-')+'.png';
+    save.download='lockscreen-'+$('clock').value.replaceAll(':','-')+(format==='GIF'?'.gif':'.png');
+    save.textContent='直接保存 '+format;
     save.hidden=false;
-    $('estimate').textContent='本次导出 '+megabytes(blob.size);
-    status('已生成。如果浏览器没有自动下载，请点击「直接保存 APNG」。');
+    $('estimate').textContent=format+' · '+megabytes(blob.size)+' · '+frameTimes(data).length+' 帧';
+    status('已生成。如果浏览器没有自动下载，请点击「直接保存 '+format+'」。');
     save.click();
   } catch(error) {
     status('导出失败。'+error.message);
     $('retry').hidden=false;
+    $('retry').onclick=()=>exportAnimation(format,true);
     $('estimate').textContent='导出未完成';
   } finally {
     exporting=false;
     $('settings').inert=false;
-    for(const id of ['export','play','end']) $(id).disabled=false;
+    for(const id of ['export','exportGif','play','end']) $(id).disabled=false;
     finalPreview(false);
   }
 }
-$('export').onclick=()=>exportAnimation();
-$('retry').onclick=()=>exportAnimation(true);
+$('export').onclick=()=>exportAnimation('APNG');
+$('exportGif').onclick=()=>exportAnimation('GIF');
 $('play').onclick=play;
 $('end').onclick=()=>finalPreview(false);
 $('add').onclick=()=>{
@@ -767,6 +855,110 @@ $('settings').addEventListener('input',event=>{
   if(event.target.id==='zoom' && loaded) constrainWallpaper();
   if(!event.target.closest('#messages') && event.target.type!=='file') finalPreview();
 });
+const configFields=['clock','format','wake','locale','zoom','glow','clockColor','dateColor',
+  'cardColor','opacity','nameColor','bodyColor','stampColor','avatarColor','interval','hold',
+  'fps','quality','apngMode','loops'];
+function configImage(image) {
+  if(!image) return null;
+  if(image.src?.startsWith('data:image/')) return image.src;
+  if(image instanceof HTMLCanvasElement) return image.toDataURL('image/png');
+  const surface=document.createElement('canvas');
+  surface.width=image.naturalWidth;
+  surface.height=image.naturalHeight;
+  surface.getContext('2d').drawImage(image,0,0);
+  return surface.toDataURL('image/png');
+}
+$('exportConfig').onclick=()=>{
+  try {
+    const includeImages=$('configImages').checked;
+    const config={
+      type:'PhoneMessage',version:1,
+      settings:Object.fromEntries(configFields.map(id=>[id,$(id).value])),
+      framing:{...wallpaperFrame}
+    };
+    if(includeImages) config.wallpaper=configImage(wall);
+    if($('configNotifications').checked) {
+      config.notifications=messages.map(item=>includeImages?{avatar:configImage(item.avatar)}:{});
+    }
+    const file=new Blob([JSON.stringify(config,null,2)],{type:'application/json'});
+    const url=URL.createObjectURL(file);
+    const link=document.createElement('a');
+    link.href=url;
+    link.download='PhoneMessage-config.json';
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),60000);
+    status('已生成配置文件。');
+  } catch(error) {
+    status('无法导出配置。'+error.message);
+  }
+};
+function validatedSetting(id,value) {
+  if(typeof value!=='string') throw Error('设置格式有误。');
+  const input=$(id);
+  const candidate=input.cloneNode(true);
+  candidate.value=value;
+  if(!candidate.value || candidate.validity?.badInput || candidate.validity?.rangeOverflow ||
+     candidate.validity?.rangeUnderflow || (input.type==='color'&&!/^#[0-9a-f]{6}$/i.test(value))) {
+    throw Error('设置值无效。');
+  }
+  return candidate.value;
+}
+async function decodeConfigImage(value) {
+  if(value===null || value===undefined) return null;
+  if(typeof value!=='string' || !/^data:image\/(png|jpeg|webp|gif|avif|bmp);base64,/i.test(value)) {
+    throw Error('内嵌图片格式无效。');
+  }
+  return imageFrom(value);
+}
+$('importConfig').onclick=()=>$('configFile').click();
+$('configFile').onchange=async()=>{
+  const input=$('configFile');
+  const file=input.files[0];
+  if(!file || exporting) return;
+  input.value='';
+  $('settings').inert=true;
+  for(const id of ['export','exportGif','play','end']) $(id).disabled=true;
+  try {
+    const config=JSON.parse(await file.text());
+    if(config?.type!=='PhoneMessage' || config.version!==1 || !config.settings ||
+       typeof config.settings!=='object' || Array.isArray(config.settings)) {
+      throw Error('请选择 PhoneMessage 配置文件。');
+    }
+    const settings=configFields.filter(id=>Object.hasOwn(config.settings,id))
+      .map(id=>[id,validatedSetting(id,config.settings[id])]);
+    if(Object.hasOwn(config,'notifications') && !Array.isArray(config.notifications)) {
+      throw Error('通知配置无效。');
+    }
+    const nextWall=await decodeConfigImage(config.wallpaper);
+    const items=config.notifications?await Promise.all(config.notifications.map(async item=>{
+      const avatar=await decodeConfigImage(item?.avatar);
+      return {name:'',stamp:'',body:'',avatar,avatarName:avatar?'配置中的头像':''};
+    })):null;
+    for(const [id,value] of settings) $(id).value=value;
+    if(nextWall) {
+      wallRequest++;
+      wall=nextWall;
+      $('wallFile').value='';
+    }
+    wallpaperFrame.x=Number.isFinite(config.framing?.x)?config.framing.x:0;
+    wallpaperFrame.y=Number.isFinite(config.framing?.y)?config.framing.y:0;
+    constrainWallpaper();
+    for(const id of ['opacity','glow','zoom']) $(id+'Value').value=$(id).value+'%';
+    if(items) {
+      selectedMessages.clear();
+      messages.length=0;
+      for(const item of items) messages.push(item);
+      renderMessages();
+    }
+    status(items?'已导入配置与空白通知。':'已导入配置，当前通知已保留。');
+  } catch(error) {
+    status('无法导入配置。'+error.message);
+  } finally {
+    $('settings').inert=false;
+    for(const id of ['export','exportGif','play','end']) $(id).disabled=false;
+    finalPreview();
+  }
+};
 async function init() {
   const local=new Date();
   local.setMinutes(local.getMinutes()-local.getTimezoneOffset());
@@ -776,7 +968,7 @@ async function init() {
   loaded=true;
   renderMessages();
   finalPreview();
-  for(const id of ['export','play','end']) $(id).disabled=false;
+  for(const id of ['export','exportGif','play','end','exportConfig','importConfig']) $(id).disabled=false;
 }
 init().catch(()=>status('无法加载默认手机素材。'));
 </script>
