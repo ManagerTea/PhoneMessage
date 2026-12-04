@@ -89,9 +89,9 @@ summary{cursor:pointer;overflow-wrap:anywhere} details .grid,details .actions,de
 </section>
 <section>
 <div class="heading"><h2>配置</h2></div>
-<label class="file-row"><input id="configNotifications" type="checkbox" style="width:auto">包含通知数量与顺序</label>
+<label class="file-row"><input id="configNotifications" type="checkbox" style="width:auto">包含通知内容（姓名、正文、发送时间）</label>
 <label class="file-row"><input id="configImages" type="checkbox" style="width:auto">包含壁纸图片（同时勾选通知时也包含头像）</label>
-<small>配置会保存编辑参数。发送者姓名、消息正文和发送时间不会写入配置。</small>
+<small>配置会保存编辑参数。勾选「包含通知内容」可一并保存通知及其顺序。</small>
 <div class="actions">
 <button type="button" id="exportConfig" disabled>导出配置</button>
 <button type="button" id="importConfig" disabled>导入配置</button>
@@ -921,7 +921,11 @@ $('exportConfig').onclick=()=>{
     };
     if(includeImages) config.wallpaper=configImage(wall);
     if($('configNotifications').checked) {
-      config.notifications=messages.map(item=>includeImages?{avatar:configImage(item.avatar)}:{});
+      config.notifications=messages.map(({name,body,stamp,avatar})=>{
+        const item={name,body,stamp};
+        if(includeImages) item.avatar=configImage(avatar);
+        return item;
+      });
     }
     const file=new Blob([JSON.stringify(config,null,2)],{type:'application/json'});
     const url=URL.createObjectURL(file);
@@ -975,7 +979,13 @@ $('configFile').onchange=async()=>{
     const nextWall=await decodeConfigImage(config.wallpaper);
     const items=config.notifications?await Promise.all(config.notifications.map(async item=>{
       const avatar=await decodeConfigImage(item?.avatar);
-      return {name:'',stamp:'',body:'',avatar,avatarName:avatar?'配置中的头像':''};
+      const {name,body,stamp}=item??{};
+      return {
+        name:typeof name==='string'?name:'',
+        body:typeof body==='string'?body:'',
+        stamp:typeof stamp==='string'?stamp:'',
+        avatar,avatarName:avatar?'配置中的头像':''
+      };
     })):null;
     for(const [id,value] of settings) $(id).value=value;
     if(nextWall) {
@@ -993,7 +1003,7 @@ $('configFile').onchange=async()=>{
       for(const item of items) messages.push(item);
       renderMessages();
     }
-    status(items?'已导入配置与空白通知。':'已导入配置，当前通知已保留。');
+    status(items?'已导入配置与通知。':'已导入配置，当前通知已保留。');
   } catch(error) {
     status('无法导入配置。'+error.message);
   } finally {
