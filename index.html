@@ -647,6 +647,13 @@ async function makeAPNG(data,progress,layer="combined") {
   const output=[new Uint8Array([137,80,78,71,13,10,26,10]),
     ...chunk('IHDR',pngHeader(g.canvas.width,g.canvas.height)),
     ...chunk('acTL',integers(times.length,data.loops))];
+  // A decoder that only reads the PNG default image should see the lit screen.
+  const separateCover=layer==='background' && data.waking;
+  if(separateCover) {
+    const cover=capturePixels(g,data,data.total,layer);
+    const bytes=await compressPNGFrame(cover,deltaRect(cover,null));
+    output.push(...chunk('IDAT',bytes));
+  }
   let sequence=0, previous=null;
   for(const [i,time] of times.entries()) {
     progress(i+1,times.length);
@@ -660,7 +667,7 @@ async function makeAPNG(data,progress,layer="combined") {
     view.setUint16(20,(times[i+1]??data.total)-time);
     view.setUint16(22,1000);
     output.push(...chunk('fcTL',control));
-    if(i===0) output.push(...chunk('IDAT',bytes));
+    if(i===0 && !separateCover) output.push(...chunk('IDAT',bytes));
     else {
       const frameData=new Uint8Array(4+bytes.length);
       frameData.set(integers(sequence++));
