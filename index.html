@@ -25,6 +25,8 @@ label{display:grid;gap:5px;color:var(--muted)}
 label>input,label>select,label>textarea{width:100%} input[type=color]{height:35px;padding:3px}
 textarea{resize:vertical} small,#status{color:var(--muted)} #status{min-height:21px}
 details{border:1px solid var(--line);border-radius:9px;margin-top:9px;padding:10px}
+.message-head{display:flex;align-items:center;gap:8px;margin-top:9px}.message-head details{flex:1;margin:0;min-width:0}.drag-handle{touch-action:none;cursor:grab;padding:6px 10px;align-self:flex-start}.message-head.dragging{opacity:.56}.drag-handle:active{cursor:grabbing}
+dialog{width:min(90vw,380px);border:1px solid var(--line);border-radius:14px;background:var(--panel);color:inherit;padding:20px}dialog::backdrop{background:#000a}#avatarPreview{width:min(100%,220px);margin:15px auto;cursor:grab;touch-action:none}dialog .actions{margin-top:12px}
 summary{cursor:pointer;overflow-wrap:anywhere} details .grid,details .actions,details label.body{margin-top:9px}
 @media(max-width:740px){main{padding:16px}.layout{grid-template-columns:1fr}.preview{position:static}canvas{width:min(100%,240px)}}
 </style>
@@ -77,13 +79,23 @@ summary{cursor:pointer;overflow-wrap:anywhere} details .grid,details .actions,de
 <div class="grid">
 <label>通知间隔（秒）<input id="interval" type="number" min=".4" max="10" step=".1" value="1.2"></label>
 <label>结束停留（秒）<input id="hold" type="number" min=".2" max="15" step=".1" value="1.5"></label>
+<label>动画帧率<select id="fps"><option value="6">6 fps</option><option value="10" selected>10 fps</option><option value="15">15 fps</option><option value="20">20 fps</option><option value="30">30 fps</option></select></label>
+<label>导出画质（分辨率）<select id="quality"><option value="1">原尺寸 · 576 × 1152</option><option value=".75" selected>均衡 · 432 × 864</option><option value=".5">省空间 · 288 × 576</option></select></label>
 <label>循环播放<select id="loops"><option value="1">一次</option><option value="2">两次</option><option value="0">无限</option></select></label>
 </div>
 </section>
 </div>
 </div>
 </main>
+<dialog id="avatarDialog" aria-labelledby="avatarTitle">
+<h2 id="avatarTitle">调整头像</h2>
+<p>拖动图片调整位置，圆圈内为最终显示区域。</p>
+<canvas id="avatarPreview" width="240" height="240" aria-label="头像裁切预览"></canvas>
+<label>头像缩放 <output id="avatarZoomValue">100%</output><input id="avatarZoom" type="range" min="100" max="400" value="100"></label>
+<div class="actions"><button id="avatarCancel" type="button">取消</button><button id="avatarConfirm" type="button" class="primary">确认应用</button></div>
+</dialog>
 <template id="messageTemplate">
+<div class="message-head"><button type="button" class="drag-handle" title="拖动排序，或使用上下方向键">⠿</button>
 <details>
 <summary></summary>
 <label class="file-row"><input type="checkbox" data-target style="width:auto">选为批量应用目标</label>
@@ -93,8 +105,9 @@ summary{cursor:pointer;overflow-wrap:anywhere} details .grid,details .actions,de
 </div>
 <label class="body">消息正文<textarea data-field="body" rows="2"></textarea></label>
 <div class="grid"><label>圆形头像<input type="file" accept="image/*" data-avatar></label></div>
-<div class="actions"><button data-action="apply">应用发送者与头像</button><button data-action="clear">清除头像</button><button data-action="up">上移</button><button data-action="down">下移</button><button data-action="remove">删除通知</button></div>
+<div class="actions"><button data-action="apply">应用发送者与头像</button><button data-action="clear">清除头像</button><button data-action="remove">删除通知</button></div>
 </details>
+</div>
 </template>
 <script>
 'use strict';
@@ -104,9 +117,6 @@ const W = 576, H = 1152;
 const screen = {x:37,y:28,w:502,h:1097};
 const canvas = $('preview');
 const ctx = canvas.getContext('2d');
-const measurement = document.createElement('canvas');
-measurement.width=W;
-measurement.height=H;
 const wallpaperFrame={x:0,y:0};
 const selectedMessages=new Set();
 let estimateTimer, estimateVersion=0, savedUrl;
@@ -133,9 +143,10 @@ async function readImage(file) {
   try { return await imageFrom(url); } finally { URL.revokeObjectURL(url); }
 }
 function cover(g,img,x,y,w,h,zoom=1,offsetX=0,offsetY=0) {
-  const scale = Math.max(w/img.naturalWidth,h/img.naturalHeight)*zoom;
-  const sw=w/scale, sh=h/scale;
-  g.drawImage(img,bound((img.naturalWidth-sw)/2-offsetX/scale,0,img.naturalWidth-sw),bound((img.naturalHeight-sh)/2-offsetY/scale,0,img.naturalHeight-sh),sw,sh,x,y,w,h);
+  const iw=img.naturalWidth || img.width, ih=img.naturalHeight || img.height;
+  const scale=Math.max(w/iw,h/ih)*zoom;
+  const sw=Math.min(iw,w/scale), sh=Math.min(ih,h/scale);
+  g.drawImage(img,bound((iw-sw)/2-offsetX/scale,0,iw-sw),bound((ih-sh)/2-offsetY/scale,0,ih-sh),sw,sh,x,y,w,h);
 }
 const bound = (n,min,max) => Math.min(max,Math.max(min,n));
 function setting(id) {
@@ -156,7 +167,7 @@ function scene() {
     wall, waking, start, interval, transition, colors, wallpaperFrame:{...wallpaperFrame}, zoom:Number($('zoom').value)/100, glow:Number($('glow').value)/100, opacity:Number($('opacity').value)/100,
     messages:messages.map(message=>({...message})),
     total: (messages.length ? start+(messages.length-1)*interval+transition : waking ? 800 : 0) + Math.round(setting('hold')*1000),
-    loops:Number($('loops').value)
+    loops:Number($('loops').value), fps:Number($('fps').value), quality:Number($('quality').value)
   };
 }
 function text(g,value,x,y,color,size,weight=400,align='left') {
@@ -197,9 +208,17 @@ function card(data,item,y,alpha) {
   const {colors,opacity} = data;
   ink.save();
   ink.globalAlpha=alpha*opacity;
-  rounded(ink,58,y,460,116,24);
+  rounded(ink,58,y,460,116,26);
   ink.fillStyle=colors.card;
+  ink.shadowColor=colors.card;
+  ink.shadowBlur=5;
   ink.fill();
+  ink.shadowBlur=0;
+  ink.globalAlpha=alpha*opacity*.24;
+  ink.lineWidth=1.2;
+  ink.strokeStyle='#ffffff';
+  rounded(ink,58.6,y+.6,458.8,114.8,25.4);
+  ink.stroke();
   ink.globalAlpha=alpha;
   ink.save();
   ink.beginPath();
@@ -289,14 +308,15 @@ function play() {
 }
 function renderMessages(openItem) {
   const list=$('messages');
-  const opened=new Set([...list.children].filter(row=>row.open).map(row=>row.message));
+  const opened=new Set([...list.children].filter(row=>row.querySelector("details").open).map(row=>row.message));
   list.replaceChildren();
   messages.forEach((item,index)=>{
     const row=$('messageTemplate').content.firstElementChild.cloneNode(true);
+    const details=row.querySelector('details');
     const summary=row.querySelector('summary');
     const title=()=>{summary.textContent=(index+1)+'. '+(item.name || '未命名通知')+(item.stamp?' · '+item.stamp:'');};
     row.message=item;
-    row.open=opened.has(item)||item===openItem;
+    details.open=opened.has(item)||item===openItem;
     const target=row.querySelector('[data-target]');
     target.checked=selectedMessages.has(item);
     target.onchange=()=>{
@@ -304,6 +324,7 @@ function renderMessages(openItem) {
       else selectedMessages.delete(item);
     };
     title();
+    setupSorting(row,item,index);
     row.querySelectorAll('[data-field]').forEach(input=>{
       input.value=item[input.dataset.field];
       input.oninput=()=>{item[input.dataset.field]=input.value; title(); finalPreview();};
@@ -317,14 +338,10 @@ function renderMessages(openItem) {
       try {
         const avatar=await readImage(file);
         if(!upload.isConnected || upload.files[0]!==file) return;
-        item.avatar=avatar;
-        item.avatarName=file.name;
-        renderMessages(item);
-        finalPreview();
+        openAvatarEditor(item,avatar,file.name);
+        upload.value='';
       } catch { status('无法读取这张头像图片。'); }
     };
-    row.querySelector('[data-action=up]').disabled=index===0;
-    row.querySelector('[data-action=down]').disabled=index===messages.length-1;
     row.querySelectorAll('[data-action]').forEach(button=>button.onclick=()=>{
       const action=button.dataset.action;
       if(action==='clear') {delete item.avatar; delete item.avatarName;}
@@ -342,16 +359,137 @@ function renderMessages(openItem) {
         selectedMessages.delete(item);
         messages.splice(index,1);
       }
-      if(action==='up'||action==='down') {
-        const target=index+(action==='up'?-1:1);
-        [messages[index],messages[target]]=[messages[target],messages[index]];
-      }
       renderMessages();
       finalPreview();
     });
     list.append(row);
   });
 }
+function setupSorting(row,item,index) {
+  const handle=row.querySelector('.drag-handle');
+  handle.setAttribute('aria-label','拖动第 '+(index+1)+' 条通知排序');
+  const list=$('messages');
+  let pointer=null, orderBefore, scrollFrame, pointerY;
+  function moveRow() {
+    const others=[...list.children].filter(other=>other!==row);
+    const next=others.find(other=>{
+      const rect=other.getBoundingClientRect();
+      return pointerY<rect.top+rect.height/2;
+    });
+    if(next!==(row.nextElementSibling||undefined)) list.insertBefore(row,next||null);
+  }
+  function scrollWhileDragging() {
+    const speed=pointerY<70?-14:pointerY>window.innerHeight-70?14:0;
+    if(speed) {window.scrollBy(0,speed); moveRow();}
+    scrollFrame=requestAnimationFrame(scrollWhileDragging);
+  }
+  handle.onpointerdown=event=>{
+    if(event.button!==0 || pointer!==null) return;
+    pointer=event.pointerId;
+    pointerY=event.clientY;
+    orderBefore=[...list.children];
+    // Keep capture on the stationary list when rows are moved in the DOM.
+    list.setPointerCapture(pointer);
+    row.classList.add('dragging');
+    function finish(commit) {
+      cancelAnimationFrame(scrollFrame);
+      if(commit) messages.splice(0,messages.length,...[...list.children].map(child=>child.message));
+      else list.append(...orderBefore);
+      row.classList.remove('dragging');
+      list.onpointermove=list.onpointerup=list.onpointercancel=list.onlostpointercapture=null;
+      pointer=null;
+      if(commit) {
+        renderMessages();
+        finalPreview();
+      }
+    }
+    list.onpointermove=event=>{
+      if(event.pointerId!==pointer) return;
+      pointerY=event.clientY;
+      moveRow();
+    };
+    list.onpointerup=event=>{if(event.pointerId===pointer) finish(true);};
+    list.onpointercancel=list.onlostpointercapture=event=>{if(event.pointerId===pointer) finish(false);};
+    scrollFrame=requestAnimationFrame(scrollWhileDragging);
+  };
+  handle.onkeydown=event=>{
+    if(!['ArrowUp','ArrowDown'].includes(event.key)) return;
+    event.preventDefault();
+    const next=bound(index+(event.key==='ArrowUp'?-1:1),0,messages.length-1);
+    if(next===index) return;
+    messages.splice(index,1);
+    messages.splice(next,0,item);
+    renderMessages();
+    list.children[next].querySelector('.drag-handle').focus();
+    finalPreview();
+  };
+}
+const avatarDialog=$('avatarDialog');
+const avatarPreview=$('avatarPreview');
+const avatarZoom=$('avatarZoom');
+let avatarDraft, avatarDrag;
+function drawAvatarDraft() {
+  const {image,x,y}=avatarDraft;
+  const g=avatarPreview.getContext('2d');
+  g.clearRect(0,0,240,240);
+  cover(g,image,0,0,240,240,Number(avatarZoom.value)/100,x,y);
+  g.save();
+  g.fillStyle='#0009';
+  g.beginPath();
+  g.rect(0,0,240,240);
+  g.moveTo(240,120);
+  g.arc(120,120,120,0,Math.PI*2);
+  g.fill('evenodd');
+  g.restore();
+}
+function constrainAvatar() {
+  const {image,x,y}=avatarDraft;
+  const scale=Math.max(240/image.naturalWidth,240/image.naturalHeight)*Number(avatarZoom.value)/100;
+  const maxX=Math.max(0,(image.naturalWidth*scale-240)/2);
+  const maxY=Math.max(0,(image.naturalHeight*scale-240)/2);
+  avatarDraft.x=bound(x,-maxX,maxX);
+  avatarDraft.y=bound(y,-maxY,maxY);
+}
+function openAvatarEditor(item,image,name) {
+  avatarDraft={item,image,name,x:0,y:0};
+  avatarZoom.value=100;
+  $('avatarZoomValue').value='100%';
+  drawAvatarDraft();
+  if(!avatarDialog.open) avatarDialog.showModal();
+}
+avatarZoom.oninput=()=>{
+  $('avatarZoomValue').value=avatarZoom.value+'%';
+  constrainAvatar();
+  drawAvatarDraft();
+};
+avatarPreview.onpointerdown=event=>{
+  if(event.button!==0 || avatarDrag) return;
+  avatarDrag={id:event.pointerId,x:event.clientX,y:event.clientY};
+  avatarPreview.setPointerCapture(event.pointerId);
+};
+avatarPreview.onpointermove=event=>{
+  if(avatarDrag?.id!==event.pointerId || !avatarDraft) return;
+  const scale=240/avatarPreview.getBoundingClientRect().width;
+  avatarDraft.x+=(event.clientX-avatarDrag.x)*scale;
+  avatarDraft.y+=(event.clientY-avatarDrag.y)*scale;
+  avatarDrag={id:event.pointerId,x:event.clientX,y:event.clientY};
+  constrainAvatar();
+  drawAvatarDraft();
+};
+avatarPreview.onlostpointercapture=()=>{avatarDrag=null;};
+avatarDialog.onclose=()=>{avatarDraft=null; avatarDrag=null;};
+$('avatarCancel').onclick=()=>avatarDialog.close();
+$('avatarConfirm').onclick=()=>{
+  const {item,image,name,x,y}=avatarDraft;
+  const crop=document.createElement('canvas');
+  crop.width=crop.height=240;
+  cover(crop.getContext('2d'),image,0,0,240,240,Number(avatarZoom.value)/100,x,y);
+  item.avatar=crop;
+  item.avatarName=name;
+  avatarDialog.close();
+  renderMessages(item);
+  finalPreview();
+};
 const encoder=new TextEncoder();
 const crcTable=Uint32Array.from({length:256},(_,i)=>{
   for(let bit=0;bit<8;bit++) i=(i>>>1)^((i&1)?0xedb88320:0);
@@ -400,7 +538,7 @@ async function pngFrame(surface=canvas,useDataURL=false) {
 function frameTimes(data) {
   const times=[0];
   function sample(from,to) {
-    for(let at=from;at<to;at+=50) times.push(at);
+    for(let step=0;from+Math.round(step*1000/data.fps)<to;step++) times.push(from+Math.round(step*1000/data.fps));
     times.push(to);
   }
   if(data.waking) sample(220,780);
@@ -410,6 +548,43 @@ function frameTimes(data) {
   });
   return times;
 }
+function captureContext(data) {
+  const surface=document.createElement('canvas');
+  surface.width=Math.round(W*data.quality);
+  surface.height=Math.round(H*data.quality);
+  const g=surface.getContext('2d',{willReadFrequently:true});
+  g.setTransform(surface.width/W,0,0,surface.height/H,0,0);
+  return g;
+}
+function capturePixels(g,data,time) {
+  draw(data,time,g);
+  return g.getImageData(0,0,g.canvas.width,g.canvas.height);
+}
+function deltaRect(current,previous) {
+  const {width,height}=current;
+  if(!previous) return {x:0,y:0,w:width,h:height};
+  const now=new Uint32Array(current.data.buffer);
+  const before=new Uint32Array(previous.data.buffer);
+  let left=width,right=-1,top=height,bottom=-1;
+  for(let y=0;y<height;y++) {
+    for(let x=0;x<width;x++) {
+      const index=y*width+x;
+      if(now[index]===before[index]) continue;
+      left=Math.min(left,x);
+      right=Math.max(right,x);
+      top=Math.min(top,y);
+      bottom=y;
+    }
+  }
+  return right<0 ? {x:0,y:0,w:1,h:1} : {x:left,y:top,w:right-left+1,h:bottom-top+1};
+}
+async function croppedPNG(surface,pixels,rect,useDataURL=false) {
+  const {x,y,w,h}=rect;
+  surface.width=w;
+  surface.height=h;
+  surface.getContext('2d').putImageData(pixels,-x,-y,x,y,w,h);
+  return pngFrame(surface,useDataURL);
+}
 function queueEstimate() {
   clearTimeout(estimateTimer);
   const version=++estimateVersion;
@@ -417,17 +592,24 @@ function queueEstimate() {
   estimateTimer=setTimeout(async()=>{
     const data=scene();
     const times=frameTimes(data);
-    const count=Math.min(times.length,9);
-    let bytes=0;
+    const count=Math.min(times.length-1,8);
+    const g=captureContext(data);
+    const tile=document.createElement('canvas');
+    const sizeOf=async index=>{
+      const pixels=capturePixels(g,data,times[index]);
+      const previous=index===0 ? null : capturePixels(g,data,times[index-1]);
+      const {idat}=await croppedPNG(tile,pixels,deltaRect(pixels,previous));
+      return idat.reduce((total,chunk)=>total+chunk.length+16,38);
+    };
     try {
+      const first=await sizeOf(0);
+      let bytes=0;
       for(let i=0;i<count;i++) {
         if(version!==estimateVersion || exporting) return;
-        const index=Math.floor((i+.5)*times.length/count);
-        draw(data,times[index],measurement.getContext('2d'));
-        const {idat}=await pngFrame(measurement);
-        bytes+=idat.reduce((total,chunk)=>total+chunk.length+16,38);
+        bytes+=await sizeOf(1+Math.floor((i+.5)*(times.length-1)/count));
       }
-      if(version===estimateVersion) $('estimate').textContent='预计约 '+megabytes(65+bytes/count*times.length)+' · '+times.length+' 帧';
+      const estimate=65+first+(count ? bytes/count*(times.length-1) : 0);
+      if(version===estimateVersion) $('estimate').textContent='预计约 '+megabytes(estimate)+' · '+times.length+' 帧';
     } catch {
       if(version===estimateVersion) $('estimate').textContent='暂时无法估算体积';
     }
@@ -436,17 +618,21 @@ function queueEstimate() {
 async function makeAPNG(data,progress,useDataURL=false) {
   const times=frameTimes(data);
   const output=[new Uint8Array([137,80,78,71,13,10,26,10])];
-  let sequence=0;
+  const g=captureContext(data);
+  const tile=document.createElement('canvas');
+  let sequence=0, previous=null;
   for(const [i,time] of times.entries()) {
     progress(i+1,times.length);
-    draw(data,time);
-    const {header,idat}=await pngFrame(canvas,useDataURL);
+    const pixels=capturePixels(g,data,time);
+    const rect=deltaRect(pixels,previous);
+    const {header,idat}=await croppedPNG(tile,pixels,rect,useDataURL);
+    previous=pixels;
     if(i===0) {
       output.push(...chunk('IHDR',header));
       output.push(...chunk('acTL',integers(times.length,data.loops)));
     }
     const control=new Uint8Array(26);
-    control.set(integers(sequence++,W,H,0,0));
+    control.set(integers(sequence++,rect.w,rect.h,rect.x,rect.y));
     const controlView=new DataView(control.buffer);
     controlView.setUint16(20,(times[i+1]??data.total)-time);
     controlView.setUint16(22,1000);
