@@ -34,13 +34,12 @@ summary{cursor:pointer;overflow-wrap:anywhere} details .grid,details .actions,de
 </head>
 <body>
 <main>
-<header><h1>锁屏动图</h1><div class="actions"><span id="estimate" aria-live="polite"></span><button id="exportLayers" disabled>分层导出</button><button id="exportGif" disabled>导出 GIF</button><button id="export" class="primary" disabled>导出 APNG</button></div></header>
+<header><h1>锁屏动图</h1><div class="actions"><span id="estimate" aria-live="polite"></span><button id="exportGif" disabled>导出透明 GIF</button><button id="export" class="primary" disabled>导出透明 APNG</button></div></header>
 <div class="layout">
 <div class="preview">
 <canvas id="preview" width="576" height="1152" aria-label="手机锁屏预览"></canvas>
 <div class="actions"><button id="play" disabled>播放动画</button><button id="end" disabled>查看最终状态</button></div>
 <div id="status" role="status"></div>
-<div id="layerLinks" class="actions" hidden><a id="saveBackground">保存手机背景</a><a id="saveStillBackground" hidden>保存亮屏静态背景</a><a id="saveNotifications">保存通知动图</a></div>
 <a id="save" hidden>直接保存 APNG</a><button id="retry" hidden>重新生成并保存</button>
 </div>
 <div id="settings">
@@ -78,6 +77,7 @@ summary{cursor:pointer;overflow-wrap:anywhere} details .grid,details .actions,de
 </section>
 <section>
 <div class="heading"><h2>动画</h2></div>
+<small>导出只包含日期、时间和通知，预览中的手机与壁纸用于对齐。</small>
 <div class="grid">
 <label>通知间隔（秒）<input id="interval" type="number" min=".4" max="10" step=".1" value="1.2"></label>
 <label>结束停留（秒）<input id="hold" type="number" min=".2" max="15" step=".1" value="1.5"></label>
@@ -272,10 +272,18 @@ function drawNotifications(data,time) {
     ink.restore();
   }
 }
-function draw(data,time,target=ctx,layer="combined") {
+function drawClock(data) {
+  text(ink,data.date,W/2,165,data.colors.date,29,570,'center');
+  text(ink,data.clock,W/2,293,data.colors.clock,133,700,'center');
+}
+function draw(data,time,target=ctx,overlayOnly=false) {
   target.clearRect(0,0,W,H);
   ink.clearRect(0,0,W,H);
-  if(layer==="notifications") {
+  const bright=data.waking ? ease((time-220)/560) : 1;
+  if(overlayOnly) {
+    ink.globalAlpha=bright;
+    drawClock(data);
+    ink.globalAlpha=1;
     drawNotifications(data,time);
     target.drawImage(screenLayer,0,0);
     return;
@@ -283,7 +291,6 @@ function draw(data,time,target=ctx,layer="combined") {
   target.drawImage(phone,0,0);
   ink.fillStyle='#030407';
   ink.fillRect(0,0,W,H);
-  const bright=data.waking ? ease((time-220)/560) : 1;
   ink.globalAlpha=bright;
   cover(ink,data.wall,screen.x,screen.y,screen.w,screen.h,data.zoom,data.wallpaperFrame.x,data.wallpaperFrame.y);
   if(data.glow && bright) {
@@ -293,9 +300,8 @@ function draw(data,time,target=ctx,layer="combined") {
     ink.fillStyle=light;
     ink.fillRect(screen.x,screen.y,screen.w,screen.h);
   }
-  text(ink,data.date,W/2,165,data.colors.date,29,570,'center');
-  text(ink,data.clock,W/2,293,data.colors.clock,133,700,'center');
-  if(layer==="combined") drawNotifications(data,time);
+  drawClock(data);
+  drawNotifications(data,time);
   rounded(ink,197,1090,182,6,3);
   ink.fillStyle=data.colors.clock;
   ink.fill();
@@ -532,14 +538,14 @@ function chunk(type,data) {
   }
   return [integers(data.length),label,data,integers(crc^0xffffffff)];
 }
-function frameTimes(data,layer="combined") {
+function frameTimes(data) {
   const times=[0];
   function sample(from,to) {
     for(let step=0;from+Math.round(step*1000/data.fps)<to;step++) times.push(from+Math.round(step*1000/data.fps));
     times.push(to);
   }
-  if(data.waking && layer!=="notifications") sample(220,780);
-  if(layer!=="background") data.messages.forEach((_,i)=>{
+  if(data.waking) sample(220,780);
+  data.messages.forEach((_,i)=>{
     const start=data.start+i*data.interval;
     sample(start,start+data.transition);
   });
@@ -557,8 +563,8 @@ function captureContext(data) {
   g.setTransform(surface.width/W,0,0,surface.height/H,0,0);
   return g;
 }
-function capturePixels(g,data,time,layer="combined") {
-  draw(data,time,g,layer);
+function capturePixels(g,data,time) {
+  draw(data,time,g,true);
   return g.getImageData(0,0,g.canvas.width,g.canvas.height);
 }
 function deltaRect(current,previous) {
@@ -641,23 +647,16 @@ function queueEstimate() {
     }
   },350);
 }
-async function makeAPNG(data,progress,layer="combined") {
-  const times=frameTimes(data,layer);
+async function makeAPNG(data,progress) {
+  const times=frameTimes(data);
   const g=captureContext(data);
   const output=[new Uint8Array([137,80,78,71,13,10,26,10]),
     ...chunk('IHDR',pngHeader(g.canvas.width,g.canvas.height)),
     ...chunk('acTL',integers(times.length,data.loops))];
-  // A decoder that only reads the PNG default image should see the lit screen.
-  const separateCover=layer==='background' && data.waking;
-  if(separateCover) {
-    const cover=capturePixels(g,data,data.total,layer);
-    const bytes=await compressPNGFrame(cover,deltaRect(cover,null));
-    output.push(...chunk('IDAT',bytes));
-  }
   let sequence=0, previous=null;
   for(const [i,time] of times.entries()) {
     progress(i+1,times.length);
-    const pixels=capturePixels(g,data,time,layer);
+    const pixels=capturePixels(g,data,time);
     const rect=deltaRect(pixels,data.fullFrames?null:previous);
     const bytes=await compressPNGFrame(pixels,rect,data.fullFrames)
     previous=pixels;
@@ -667,7 +666,7 @@ async function makeAPNG(data,progress,layer="combined") {
     view.setUint16(20,(times[i+1]??data.total)-time);
     view.setUint16(22,1000);
     output.push(...chunk('fcTL',control));
-    if(i===0 && !separateCover) output.push(...chunk('IDAT',bytes));
+    if(i===0) output.push(...chunk('IDAT',bytes));
     else {
       const frameData=new Uint8Array(4+bytes.length);
       frameData.set(integers(sequence++));
@@ -760,13 +759,6 @@ async function makeGIF(data,progress) {
   output.push(Uint8Array.of(0x3b));
   return new Blob(output,{type:'image/gif'});
 }
-async function makeStillBackground(data) {
-  const g=captureContext(data);
-  draw(data,data.total,g,'background');
-  return new Promise((resolve,reject)=>g.canvas.toBlob(
-    blob=>blob?resolve(blob):reject(Error('浏览器无法保存静态背景。')),'image/png'
-  ));
-}
 function setExportLink(id,blob,filename) {
   const url=URL.createObjectURL(blob);
   exportUrls.add(url);
@@ -784,33 +776,13 @@ async function exportAnimation(format,compatibility=false) {
   $('settings').inert=true;
   for(const url of exportUrls) URL.revokeObjectURL(url);
   exportUrls.clear();
-  $('layerLinks').hidden=true;
-  $('saveStillBackground').hidden=true;
   const save=$('save');
   save.hidden=true;
   save.removeAttribute('href');
   $('retry').hidden=true;
-  for(const id of ['export','exportGif','exportLayers','play','end']) $(id).disabled=true;
+  for(const id of ['export','exportGif','play','end']) $(id).disabled=true;
   try {
-    const filename='lockscreen-'+$('clock').value.replaceAll(':','-');
-    if(format==='layers') {
-      const still=await makeStillBackground(data);
-      const background=data.waking
-        ?await makeAPNG(data,(i,n)=>status('正在生成手机背景 '+i+' / '+n+' 帧'),'background')
-        :still;
-      const notices=await makeAPNG(data,(i,n)=>status('正在生成通知图层 '+i+' / '+n+' 帧'),'notifications');
-      $('saveBackground').textContent=data.waking?'保存亮屏背景动图':'保存手机背景 PNG';
-      setExportLink('saveBackground',background,filename+(data.waking?'-background-animated.png':'-background.png'));
-      if(data.waking) {
-        setExportLink('saveStillBackground',still,filename+'-background-still.png');
-        $('saveStillBackground').hidden=false;
-      }
-      setExportLink('saveNotifications',notices,filename+'-notifications.png');
-      $('layerLinks').hidden=false;
-      $('estimate').textContent='背景 '+megabytes(background.size)+' · 通知 '+megabytes(notices.size);
-      status('两层已生成。请分别保存，通知图层放在手机背景上方，两层从 0 秒开始。');
-      return;
-    }
+    const filename='lockscreen-overlay-'+$('clock').value.replaceAll(':','-');
     const build=format==='GIF'?makeGIF:makeAPNG;
     const blob=await build(data,(i,n)=>status('正在编码 '+i+' / '+n+' 帧'));
     setExportLink('save',blob,filename+(format==='GIF'?'.gif':'.png'));
@@ -827,13 +799,12 @@ async function exportAnimation(format,compatibility=false) {
   } finally {
     exporting=false;
     $('settings').inert=false;
-    for(const id of ['export','exportGif','exportLayers','play','end']) $(id).disabled=false;
+    for(const id of ['export','exportGif','play','end']) $(id).disabled=false;
     finalPreview(false);
   }
 }
 $('export').onclick=()=>exportAnimation('APNG');
 $('exportGif').onclick=()=>exportAnimation('GIF');
-$('exportLayers').onclick=()=>exportAnimation('layers');
 $('play').onclick=play;
 $('end').onclick=()=>finalPreview(false);
 $('add').onclick=()=>{
@@ -981,7 +952,7 @@ $('configFile').onchange=async()=>{
   if(!file || exporting) return;
   input.value='';
   $('settings').inert=true;
-  for(const id of ['export','exportGif','exportLayers','play','end']) $(id).disabled=true;
+  for(const id of ['export','exportGif','play','end']) $(id).disabled=true;
   try {
     const config=JSON.parse(await file.text());
     if(config?.type!=='PhoneMessage' || config.version!==1 || !config.settings ||
@@ -1025,7 +996,7 @@ $('configFile').onchange=async()=>{
     status('无法导入配置。'+error.message);
   } finally {
     $('settings').inert=false;
-    for(const id of ['export','exportGif','exportLayers','play','end']) $(id).disabled=false;
+    for(const id of ['export','exportGif','play','end']) $(id).disabled=false;
     finalPreview();
   }
 };
@@ -1038,7 +1009,7 @@ async function init() {
   loaded=true;
   renderMessages();
   finalPreview();
-  for(const id of ['export','exportGif','exportLayers','play','end','exportConfig','importConfig']) $(id).disabled=false;
+  for(const id of ['export','exportGif','play','end','exportConfig','importConfig']) $(id).disabled=false;
 }
 init().catch(()=>status('无法加载默认手机素材。'));
 </script>
